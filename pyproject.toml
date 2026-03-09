@@ -1,0 +1,23 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "kgx2rdf"
+version = "0.1.0"
+requires-python = ">=3.10"
+dependencies = [
+    "duckdb>=1.0",
+    "pyarrow>=17.0",
+]
+
+[project.optional-dependencies]
+polars = ["polars>=0.20"]
+dev = ["pytest", "pytest-benchmark"]
+
+[project.scripts]
+kgx2rdf = "kgx2rdf.cli:main"
+
+[tool.maturin]
+python-source = "python"
+features = ["pyo3/extension-module"]
