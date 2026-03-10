@@ -14,17 +14,23 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  # Convert entire database
+  # Convert entire database (prefixes loaded automatically)
+  kgx2rdf monarch-kg.duckdb output.nt
+
+  # Convert with custom prefix overrides
   kgx2rdf monarch-kg.duckdb output.nt -p prefixes.csv
 
   # Convert only nodes
-  kgx2rdf monarch-kg.duckdb nodes.nt -p prefixes.csv --nodes-only
+  kgx2rdf monarch-kg.duckdb nodes.nt --nodes-only
 
   # Convert edges without reification
-  kgx2rdf monarch-kg.duckdb edges.nt -p prefixes.csv --edges-only --no-reify
+  kgx2rdf monarch-kg.duckdb edges.nt --edges-only --no-reify
 
   # Output gzipped file
-  kgx2rdf monarch-kg.duckdb output.nt.gz -p prefixes.csv
+  kgx2rdf monarch-kg.duckdb output.nt.gz
+
+  # Use a specific biolink model version
+  kgx2rdf monarch-kg.duckdb output.nt --biolink-version v4.2.5
 """,
     )
     parser.add_argument("db_path", type=Path, help="Path to DuckDB database")
@@ -33,14 +39,19 @@ Examples:
         "--prefix-map",
         "-p",
         type=Path,
-        required=True,
-        help="Path to prefix map CSV file",
+        default=None,
+        help="Optional prefix map CSV (overrides auto-loaded prefixes)",
     )
     parser.add_argument(
-        "--config",
-        "-c",
+        "--schema",
+        "-s",
         type=Path,
-        help="Path to property config TOML file (optional)",
+        help="Path to biolink-model.yaml (downloaded automatically if not provided)",
+    )
+    parser.add_argument(
+        "--biolink-version",
+        default="latest",
+        help="Biolink model version to download (default: latest)",
     )
     parser.add_argument(
         "--nodes-only",
@@ -65,7 +76,12 @@ Examples:
 
     start = time.time()
 
-    with RdfConverter.from_duckdb(args.db_path, args.prefix_map, args.config) as converter:
+    with RdfConverter.from_duckdb(
+        args.db_path,
+        prefix_map_path=args.prefix_map,
+        schema_path=args.schema,
+        biolink_version=args.biolink_version,
+    ) as converter:
         if args.nodes_only:
             count = converter.nodes_to_ntriples(args.output)
             entity_type = "node"

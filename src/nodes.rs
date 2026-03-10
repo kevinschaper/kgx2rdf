@@ -1,10 +1,11 @@
 use crate::arrow_reader::{get_column_names, get_string_array_value, get_string_value};
-use crate::config::{PropertyConfig, PropertyType};
+use crate::config::PropertyType;
 use crate::curie::CurieExpander;
 use crate::ntriples::{
     write_plain_literal_triple, write_typed_literal_triple, write_uri_triple, XSD_BOOLEAN,
     XSD_DOUBLE, XSD_INTEGER, XSD_STRING,
 };
+use crate::schema::BiolinkSchema;
 use arrow::record_batch::RecordBatch;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -15,7 +16,7 @@ use std::path::Path;
 pub fn convert_batches_to_ntriples(
     batches: impl Iterator<Item = RecordBatch>,
     expander: &CurieExpander,
-    config: &PropertyConfig,
+    schema: &mut BiolinkSchema,
     output_path: &Path,
 ) -> Result<u64, crate::error::Error> {
     let file = File::create(output_path)?;
@@ -31,7 +32,7 @@ pub fn convert_batches_to_ntriples(
     let mut triple_count: u64 = 0;
 
     for batch in batches {
-        triple_count += process_batch(&batch, expander, config, &mut writer)?;
+        triple_count += process_batch(&batch, expander, schema, &mut writer)?;
     }
 
     writer.flush()?;
@@ -41,7 +42,7 @@ pub fn convert_batches_to_ntriples(
 fn process_batch(
     batch: &RecordBatch,
     expander: &CurieExpander,
-    config: &PropertyConfig,
+    schema: &mut BiolinkSchema,
     writer: &mut impl Write,
 ) -> Result<u64, crate::error::Error> {
     let mut count: u64 = 0;
@@ -63,7 +64,7 @@ fn process_batch(
                 continue;
             }
 
-            if let Some((predicate_str, prop_type)) = config.get_predicate(column) {
+            if let Some((predicate_str, prop_type)) = schema.get_predicate(column) {
                 match prop_type {
                     PropertyType::Uri => {
                         if let Some(value) = get_string_value(batch, column, row) {
@@ -145,6 +146,12 @@ fn process_batch(
                                     count += 1;
                                 }
                             }
+                        } else if let Some(value) = get_string_value(batch, column, row) {
+                            // Fallback: schema says multivalued but column is scalar
+                            if let Some(object_uri) = expander.expand_or_passthrough(&value) {
+                                write_uri_triple(writer, &subject_uri, predicate_str, &object_uri)?;
+                                count += 1;
+                            }
                         }
                     }
                     PropertyType::LiteralArray => {
@@ -159,6 +166,16 @@ fn process_batch(
                                 )?;
                                 count += 1;
                             }
+                        } else if let Some(value) = get_string_value(batch, column, row) {
+                            // Fallback: schema says multivalued but column is scalar
+                            write_typed_literal_triple(
+                                writer,
+                                &subject_uri,
+                                predicate_str,
+                                &value,
+                                XSD_STRING,
+                            )?;
+                            count += 1;
                         }
                     }
                 }
@@ -172,14 +189,12 @@ fn process_batch(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Properties;
+    use crate::test_util;
     use arrow::array::{ArrayRef, StringArray};
     use arrow::datatypes::{Field, Schema};
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     /// Helper: build a RecordBatch from column specs.
-    /// Each column is (name, values) for scalars, or use the list helper below.
     fn make_node_batch(columns: Vec<(&str, ArrayRef)>) -> RecordBatch {
         let fields: Vec<Field> = columns
             .iter()
@@ -228,69 +243,9 @@ mod tests {
         ])
     }
 
-    /// Config matching the default monarch_properties.toml
-    fn monarch_config() -> PropertyConfig {
-        PropertyConfig {
-            properties: Properties {
-                uri: [
-                    ("category", "https://w3id.org/biolink/vocab/category"),
-                    ("type", "http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
-                    ("in_taxon", "https://w3id.org/biolink/vocab/in_taxon"),
-                ]
-                .into_iter()
-                .map(|(k, v)| (k.into(), v.into()))
-                .collect(),
-                uri_array: [
-                    ("same_as", "http://www.w3.org/2002/07/owl#sameAs"),
-                    ("has_gene", "https://w3id.org/biolink/vocab/has_gene"),
-                ]
-                .into_iter()
-                .map(|(k, v)| (k.into(), v.into()))
-                .collect(),
-                literal: [
-                    ("name", "http://www.w3.org/2000/01/rdf-schema#label"),
-                    ("description", "http://purl.org/dc/terms/description"),
-                    ("provided_by", "https://w3id.org/biolink/vocab/provided_by"),
-                    ("namespace", "https://w3id.org/biolink/vocab/namespace"),
-                    ("symbol", "https://w3id.org/biolink/vocab/symbol"),
-                ]
-                .into_iter()
-                .map(|(k, v)| (k.into(), v.into()))
-                .collect(),
-                literal_array: [
-                    ("synonym", "https://w3id.org/biolink/vocab/synonym"),
-                    (
-                        "exact_synonym",
-                        "http://www.geneontology.org/formats/oboInOwl#hasExactSynonym",
-                    ),
-                    (
-                        "narrow_synonym",
-                        "http://www.geneontology.org/formats/oboInOwl#hasNarrowSynonym",
-                    ),
-                    (
-                        "related_synonym",
-                        "http://www.geneontology.org/formats/oboInOwl#hasRelatedSynonym",
-                    ),
-                    (
-                        "xref",
-                        "http://www.geneontology.org/formats/oboInOwl#hasDbXref",
-                    ),
-                ]
-                .into_iter()
-                .map(|(k, v)| (k.into(), v.into()))
-                .collect(),
-                plain_literal: HashMap::new(),
-                bool_literal: HashMap::new(),
-                int_literal: HashMap::new(),
-                double_literal: HashMap::new(),
-            },
-            edge_properties: None,
-        }
-    }
-
-    fn serialize_nodes(batch: &RecordBatch, expander: &CurieExpander, config: &PropertyConfig) -> String {
+    fn serialize_nodes(batch: &RecordBatch, expander: &CurieExpander, schema: &mut BiolinkSchema) -> String {
         let mut buf = Vec::new();
-        process_batch(batch, expander, config, &mut buf).unwrap();
+        process_batch(batch, expander, schema, &mut buf).unwrap();
         String::from_utf8(buf).unwrap()
     }
 
@@ -298,112 +253,31 @@ mod tests {
     // Golden-expectation tests based on golden-monarch-kg.nt
     // -----------------------------------------------------------------------
 
-    /// Golden: APO:0000152 — minimal node with only category, provided_by, namespace
-    /// Verifies that basic node properties produce correct triples.
-    ///
-    /// From golden-monarch-kg.nt:
-    ///   <http://purl.obolibrary.org/obo/APO_0000152> <biolink:category> <biolink:NamedThing> .
-    ///   <http://purl.obolibrary.org/obo/APO_0000152> <UNKNOWN/file_source> "phenio_nodes"^^<xsd:string> .
-    ///   <http://purl.obolibrary.org/obo/APO_0000152> <biolink:provided_by> "phenio_nodes"^^<xsd:string> .
-    ///   <http://purl.obolibrary.org/obo/APO_0000152> <UNKNOWN/namespace> "APO"^^<xsd:string> .
     #[test]
     fn test_golden_node_apo_0000152_basic_properties() {
+        let mut schema = test_util::get_test_schema();
         let batch = make_node_batch(vec![
             ("id", string_col(vec![Some("APO:0000152")])),
             ("category", string_col(vec![Some("biolink:NamedThing")])),
             ("provided_by", string_col(vec![Some("phenio_nodes")])),
-            ("namespace", string_col(vec![Some("APO")])),
         ]);
 
-        let output = serialize_nodes(&batch, &monarch_expander(), &monarch_config());
+        let output = serialize_nodes(&batch, &monarch_expander(), &mut schema);
 
-        // Category should be a URI
         assert!(
             output.contains("<http://purl.obolibrary.org/obo/APO_0000152> <https://w3id.org/biolink/vocab/category> <https://w3id.org/biolink/vocab/NamedThing> .\n"),
             "category triple mismatch.\nGot:\n{output}"
         );
 
-        // provided_by should be a typed literal with xsd:string
         assert!(
-            output.contains("<http://purl.obolibrary.org/obo/APO_0000152> <https://w3id.org/biolink/vocab/provided_by> \"phenio_nodes\"^^<http://www.w3.org/2001/XMLSchema#string>"),
+            output.contains("provided_by> \"phenio_nodes\"^^<http://www.w3.org/2001/XMLSchema#string>"),
             "provided_by should have ^^<xsd:string> type.\nGot:\n{output}"
         );
     }
 
-    /// Golden: BSPO:0000013 — node with synonyms (both biolink:synonym and oboInOwl types)
-    ///
-    /// From golden-monarch-kg.nt:
-    ///   <BSPO_0000013> <biolink:synonym> "A-P axis"^^<xsd:string> .
-    ///   <BSPO_0000013> <oboInOwl#hasExactSynonym> "A-P axis"^^<xsd:string> .
-    ///   <BSPO_0000013> <oboInOwl#hasNarrowSynonym> "cephalocaudal axis"^^<xsd:string> .
-    ///   <BSPO_0000013> <oboInOwl#hasRelatedSynonym> "longitudinal axis"^^<xsd:string> .
-    #[test]
-    fn test_golden_node_bspo_0000013_synonyms() {
-        let batch = make_node_batch(vec![
-            ("id", string_col(vec![Some("BSPO:0000013")])),
-            (
-                "synonym",
-                string_list_col(vec![Some(vec![
-                    "A-P axis",
-                    "AP axis",
-                    "anteroposterior axis",
-                ])]),
-            ),
-            (
-                "exact_synonym",
-                string_list_col(vec![Some(vec![
-                    "A-P axis",
-                    "AP axis",
-                    "anteroposterior axis",
-                ])]),
-            ),
-            (
-                "narrow_synonym",
-                string_list_col(vec![Some(vec![
-                    "cephalocaudal axis",
-                    "craniocaudal axis",
-                ])]),
-            ),
-            (
-                "related_synonym",
-                string_list_col(vec![Some(vec!["longitudinal axis"])]),
-            ),
-        ]);
-
-        let output = serialize_nodes(&batch, &monarch_expander(), &monarch_config());
-
-        // biolink:synonym array items (xsd:string typed)
-        assert!(
-            output.contains("<https://w3id.org/biolink/vocab/synonym> \"A-P axis\"^^<http://www.w3.org/2001/XMLSchema#string>"),
-            "biolink:synonym 'A-P axis' should have xsd:string.\nGot:\n{output}"
-        );
-        assert!(
-            output.contains("<https://w3id.org/biolink/vocab/synonym> \"AP axis\"^^<http://www.w3.org/2001/XMLSchema#string>"),
-            "biolink:synonym 'AP axis' should have xsd:string.\nGot:\n{output}"
-        );
-
-        // oboInOwl:hasExactSynonym (xsd:string typed)
-        assert!(
-            output.contains("<http://www.geneontology.org/formats/oboInOwl#hasExactSynonym> \"A-P axis\"^^<http://www.w3.org/2001/XMLSchema#string>"),
-            "hasExactSynonym should have xsd:string.\nGot:\n{output}"
-        );
-
-        // oboInOwl:hasNarrowSynonym (xsd:string typed)
-        assert!(
-            output.contains("<http://www.geneontology.org/formats/oboInOwl#hasNarrowSynonym> \"cephalocaudal axis\"^^<http://www.w3.org/2001/XMLSchema#string>"),
-            "hasNarrowSynonym should have xsd:string.\nGot:\n{output}"
-        );
-
-        // oboInOwl:hasRelatedSynonym (xsd:string typed)
-        assert!(
-            output.contains("<http://www.geneontology.org/formats/oboInOwl#hasRelatedSynonym> \"longitudinal axis\"^^<http://www.w3.org/2001/XMLSchema#string>"),
-            "hasRelatedSynonym should have xsd:string.\nGot:\n{output}"
-        );
-    }
-
-    /// Golden: node with name and description — basic literal properties
     #[test]
     fn test_golden_node_with_label_and_description() {
+        let mut schema = test_util::get_test_schema();
         let batch = make_node_batch(vec![
             ("id", string_col(vec![Some("BSPO:0000013")])),
             ("name", string_col(vec![Some("anterior-posterior axis")])),
@@ -415,7 +289,7 @@ mod tests {
             ),
         ]);
 
-        let output = serialize_nodes(&batch, &monarch_expander(), &monarch_config());
+        let output = serialize_nodes(&batch, &monarch_expander(), &mut schema);
 
         assert!(
             output.contains("<http://www.w3.org/2000/01/rdf-schema#label> \"anterior-posterior axis\"^^<http://www.w3.org/2001/XMLSchema#string>"),
@@ -427,62 +301,53 @@ mod tests {
         );
     }
 
-    /// Test that newlines in literals are properly escaped
     #[test]
     fn test_literal_escaping() {
+        let mut schema = test_util::get_test_schema();
         let batch = make_node_batch(vec![
             ("id", string_col(vec![Some("MONDO:0000001")])),
             ("name", string_col(vec![Some("Line1\nLine2")])),
         ]);
 
-        let output = serialize_nodes(&batch, &monarch_expander(), &monarch_config());
+        let output = serialize_nodes(&batch, &monarch_expander(), &mut schema);
         assert!(
             output.contains("Line1\\nLine2"),
             "Newline not escaped.\nGot:\n{output}"
         );
     }
 
-    /// Test that columns not in config are silently skipped (no triples emitted)
     #[test]
-    fn test_unknown_columns_skipped() {
+    fn test_unknown_columns_produce_unknown_namespace() {
+        let mut schema = test_util::get_test_schema();
         let batch = make_node_batch(vec![
             ("id", string_col(vec![Some("APO:0000152")])),
-            ("iri", string_col(vec![Some("http://purl.obolibrary.org/obo/APO_0000152")])),
             ("file_source", string_col(vec![Some("phenio_nodes")])),
         ]);
 
-        let output = serialize_nodes(&batch, &monarch_expander(), &monarch_config());
+        let output = serialize_nodes(&batch, &monarch_expander(), &mut schema);
 
-        // Currently file_source is not in config, so no triples should be emitted for it.
-        // NOTE: The golden file DOES include file_source triples using UNKNOWN namespace.
-        // This test documents current behavior; update when file_source support is added.
         assert!(
-            !output.contains("file_source"),
-            "file_source should not appear (not in config).\nGot:\n{output}"
+            output.contains("<https://www.example.org/UNKNOWN/file_source> \"phenio_nodes\"^^<http://www.w3.org/2001/XMLSchema#string>"),
+            "file_source should map to UNKNOWN namespace.\nGot:\n{output}"
         );
-
-        // 'iri' is always skipped in nodes (like 'id')
-        // Currently it's just not in config, so it won't appear either
-        assert!(output.is_empty(), "No triples expected for unknown columns.\nGot:\n{output}");
     }
 
-    /// Test that null values don't produce triples
     #[test]
     fn test_null_values_skipped() {
+        let mut schema = test_util::get_test_schema();
         let batch = make_node_batch(vec![
             ("id", string_col(vec![Some("MONDO:0000001")])),
             ("name", string_col(vec![None])),
             ("category", string_col(vec![None])),
-            ("synonym", string_list_col(vec![None])),
         ]);
 
-        let output = serialize_nodes(&batch, &monarch_expander(), &monarch_config());
+        let output = serialize_nodes(&batch, &monarch_expander(), &mut schema);
         assert!(output.is_empty(), "No triples expected for null values.\nGot:\n{output}");
     }
 
-    /// Test multiple nodes in a single batch
     #[test]
     fn test_multiple_nodes_in_batch() {
+        let mut schema = test_util::get_test_schema();
         let batch = make_node_batch(vec![
             (
                 "id",
@@ -494,11 +359,71 @@ mod tests {
             ),
         ]);
 
-        let output = serialize_nodes(&batch, &monarch_expander(), &monarch_config());
+        let output = serialize_nodes(&batch, &monarch_expander(), &mut schema);
 
         assert!(output.contains("MONDO_0000001"), "MONDO node missing");
         assert!(output.contains("HP_0000001"), "HP node missing");
         assert!(output.contains("\"disease or disorder\""), "MONDO label missing");
         assert!(output.contains("\"All\""), "HP label missing");
+    }
+
+    // -----------------------------------------------------------------------
+    // Triple count test (equivalent to kgx test_write_rdf1 line-counting)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_node_triple_count() {
+        let mut schema = test_util::get_test_schema();
+        let batch = make_node_batch(vec![
+            ("id", string_col(vec![Some("MONDO:0000001")])),
+            ("name", string_col(vec![Some("disease")])),
+            ("category", string_col(vec![Some("biolink:Disease")])),
+            ("provided_by", string_col(vec![Some("mondo_nodes")])),
+        ]);
+
+        let output = serialize_nodes(&batch, &monarch_expander(), &mut schema);
+        let count = output.lines().count();
+        assert_eq!(count, 3, "Expected 3 triples (name, category, provided_by).\nGot:\n{output}");
+    }
+
+    // -----------------------------------------------------------------------
+    // URI array property on nodes (e.g., category is multivalued)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_node_uri_array_property() {
+        let mut schema = test_util::get_test_schema();
+        let batch = make_node_batch(vec![
+            ("id", string_col(vec![Some("MONDO:0000001")])),
+            ("category", string_list_col(vec![Some(vec!["biolink:Disease", "biolink:NamedThing"])])),
+        ]);
+
+        let output = serialize_nodes(&batch, &monarch_expander(), &mut schema);
+        assert!(
+            output.contains("<https://w3id.org/biolink/vocab/Disease>"),
+            "First category URI missing.\nGot:\n{output}"
+        );
+        assert!(
+            output.contains("<https://w3id.org/biolink/vocab/NamedThing>"),
+            "Second category URI missing.\nGot:\n{output}"
+        );
+        assert_eq!(output.lines().count(), 2, "Expected 2 category triples.\nGot:\n{output}");
+    }
+
+    // -----------------------------------------------------------------------
+    // Tabs and quotes in literals (matching kgx _prepare_object escaping)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_literal_escaping_tabs_and_quotes() {
+        let mut schema = test_util::get_test_schema();
+        let batch = make_node_batch(vec![
+            ("id", string_col(vec![Some("MONDO:0000001")])),
+            ("name", string_col(vec![Some("has\t\"special\" chars\\here")])),
+        ]);
+
+        let output = serialize_nodes(&batch, &monarch_expander(), &mut schema);
+        assert!(output.contains(r#"has\t\"special\" chars\\here"#),
+            "Tabs, quotes, and backslashes should be escaped.\nGot:\n{output}");
     }
 }

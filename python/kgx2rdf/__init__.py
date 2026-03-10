@@ -2,6 +2,6 @@
 
 from .kgx2rdf import nodes_to_ntriples, edges_to_ntriples  # Arrow-level API
 from .converter import RdfConverter
-from .config import load_prefix_map
+from .config import build_prefix_map, load_prefix_map, resolve_schema
 
-__all__ = ["RdfConverter", "load_prefix_map", "nodes_to_ntriples", "edges_to_ntriples"]
+__all__ = ["RdfConverter", "build_prefix_map", "load_prefix_map", "resolve_schema", "nodes_to_ntriples", "edges_to_ntriples"]

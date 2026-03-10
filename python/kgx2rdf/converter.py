@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Optional
 
-from .config import load_prefix_map
+from .config import build_prefix_map, resolve_schema
 
 # Import the Rust module (built by maturin)
 try:
@@ -18,9 +18,14 @@ except ImportError:
 class RdfConverter:
     """Convert KGX-shaped data to N-Triples RDF."""
 
-    def __init__(self, prefix_map: dict[str, str], config_path: Optional[str | Path] = None):
+    def __init__(
+        self,
+        prefix_map: dict[str, str],
+        schema_path: Optional[str | Path] = None,
+        biolink_version: str = "latest",
+    ):
         self.prefix_map = prefix_map
-        self.config_path = Path(config_path) if config_path else None
+        self._schema_path = resolve_schema(schema_path, biolink_version)
         self._conn = None
         self._node_batches = None
         self._edge_batches = None
@@ -29,14 +34,15 @@ class RdfConverter:
     def from_duckdb(
         cls,
         db_path: str | Path,
-        prefix_map_path: str | Path,
-        config_path: Optional[str | Path] = None,
+        prefix_map_path: Optional[str | Path] = None,
+        schema_path: Optional[str | Path] = None,
+        biolink_version: str = "latest",
     ) -> "RdfConverter":
-        """Create converter from a DuckDB file and prefix map CSV."""
+        """Create converter from a DuckDB file and optional prefix map CSV."""
         import duckdb
 
-        prefix_map = load_prefix_map(Path(prefix_map_path))
-        conv = cls(prefix_map, config_path)
+        prefix_map = build_prefix_map(csv_path=prefix_map_path, biolink_version=biolink_version)
+        conv = cls(prefix_map, schema_path, biolink_version)
         conv._conn = duckdb.connect(str(db_path), read_only=True)
         return conv
 
@@ -46,10 +52,11 @@ class RdfConverter:
         nodes_df,
         edges_df,
         prefix_map: dict[str, str],
-        config_path: Optional[str | Path] = None,
+        schema_path: Optional[str | Path] = None,
+        biolink_version: str = "latest",
     ) -> "RdfConverter":
         """Create converter from Polars DataFrames."""
-        conv = cls(prefix_map, config_path)
+        conv = cls(prefix_map, schema_path, biolink_version)
         if nodes_df is not None:
             conv._node_batches = nodes_df.to_arrow().to_batches()
         if edges_df is not None:
@@ -98,7 +105,7 @@ class RdfConverter:
             batches,
             self.prefix_map,
             Path(output_path),
-            self.config_path,
+            self._schema_path,
         )
 
     def edges_to_ntriples(
@@ -127,7 +134,7 @@ class RdfConverter:
             batches,
             self.prefix_map,
             Path(output_path),
-            self.config_path,
+            self._schema_path,
             reify,
         )
 

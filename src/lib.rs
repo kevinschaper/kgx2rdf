@@ -7,6 +7,9 @@ pub mod edges;
 pub mod error;
 pub mod nodes;
 pub mod ntriples;
+pub mod schema;
+#[cfg(test)]
+pub(crate) mod test_util;
 
 use arrow::pyarrow::PyArrowType;
 use arrow::record_batch::RecordBatch;
@@ -15,21 +18,21 @@ use std::path::PathBuf;
 
 /// Convert DuckDB nodes table (as Arrow) to N-Triples
 #[pyfunction]
-#[pyo3(signature = (batches, prefix_map, output_path, config_path=None))]
+#[pyo3(signature = (batches, prefix_map, output_path, schema_path))]
 fn nodes_to_ntriples(
     batches: Vec<PyArrowType<RecordBatch>>,
     prefix_map: HashMap<String, String>,
     output_path: PathBuf,
-    config_path: Option<PathBuf>,
+    schema_path: PathBuf,
 ) -> PyResult<u64> {
-    let config = config::load_config(config_path.as_ref())
+    let mut biolink_schema = schema::BiolinkSchema::from_yaml(&schema_path)
         .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
     let expander = curie::CurieExpander::new(prefix_map);
 
     nodes::convert_batches_to_ntriples(
         batches.into_iter().map(|b| b.0),
         &expander,
-        &config,
+        &mut biolink_schema,
         &output_path,
     )
     .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))
@@ -37,22 +40,22 @@ fn nodes_to_ntriples(
 
 /// Convert DuckDB edges table (as Arrow) to N-Triples with reification
 #[pyfunction]
-#[pyo3(signature = (batches, prefix_map, output_path, config_path=None, reify=true))]
+#[pyo3(signature = (batches, prefix_map, output_path, schema_path, reify=true))]
 fn edges_to_ntriples(
     batches: Vec<PyArrowType<RecordBatch>>,
     prefix_map: HashMap<String, String>,
     output_path: PathBuf,
-    config_path: Option<PathBuf>,
+    schema_path: PathBuf,
     reify: bool,
 ) -> PyResult<u64> {
-    let config = config::load_config(config_path.as_ref())
+    let mut biolink_schema = schema::BiolinkSchema::from_yaml(&schema_path)
         .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
     let expander = curie::CurieExpander::new(prefix_map);
 
     edges::convert_batches_to_ntriples(
         batches.into_iter().map(|b| b.0),
         &expander,
-        &config,
+        &mut biolink_schema,
         &output_path,
         reify,
     )

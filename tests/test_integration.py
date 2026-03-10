@@ -139,6 +139,70 @@ class TestConfig:
         assert "biolink" in prefix_map
         assert prefix_map["biolink"] == "https://w3id.org/biolink/vocab/"
 
+    def test_load_biolink_context(self):
+        """Test that biolink context.jsonld provides known prefixes."""
+        from kgx2rdf.config import load_biolink_context
+
+        ctx = load_biolink_context()
+        # Known biolink prefixes
+        assert "MONDO" in ctx
+        assert "HP" in ctx
+        assert "HGNC" in ctx
+        assert "biolink" in ctx
+        # Should not include JSON-LD keywords
+        assert "@vocab" not in ctx
+        assert "@context" not in ctx
+        # Values should be URI strings
+        assert ctx["MONDO"].startswith("http")
+
+    def test_load_biolink_context_filters_property_defs(self):
+        """Test that property definitions (entries with @type but no @prefix) are excluded."""
+        from kgx2rdf.config import load_biolink_context
+
+        ctx = load_biolink_context()
+        # Property definitions should not be in the prefix map
+        # These have @type but no @prefix: true
+        assert "_comments" not in ctx
+
+    def test_load_prefixmaps_context(self):
+        """Test that prefixmaps merged context returns prefixes."""
+        from kgx2rdf.config import load_prefixmaps_context
+
+        ctx = load_prefixmaps_context()
+        assert isinstance(ctx, dict)
+        assert len(ctx) > 100  # merged context has thousands of entries
+        # OBO prefixes should be present
+        assert "GO" in ctx
+        assert ctx["GO"].startswith("http")
+
+    def test_build_prefix_map_no_csv(self):
+        """Test build_prefix_map merges prefixmaps and biolink context."""
+        from kgx2rdf.config import build_prefix_map
+
+        pm = build_prefix_map()
+        assert "MONDO" in pm
+        assert "HP" in pm
+        assert "GO" in pm
+        assert "biolink" in pm
+
+    def test_build_prefix_map_csv_overrides(self):
+        """Test that CSV entries override auto-loaded prefixes."""
+        from kgx2rdf.config import build_prefix_map
+
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".csv", delete=False) as f:
+            f.write("prefix,namespace\n")
+            f.write("MONDO,http://custom.example.org/MONDO_\n")
+            csv_path = Path(f.name)
+
+        try:
+            pm = build_prefix_map(csv_path=csv_path)
+            # CSV should override the biolink/prefixmaps value
+            assert pm["MONDO"] == "http://custom.example.org/MONDO_"
+            # Other prefixes still present from auto sources
+            assert "HP" in pm
+        finally:
+            csv_path.unlink()
+
     def test_load_prefix_map_filters_canonical(self):
         """Test that only canonical prefixes are loaded."""
         from kgx2rdf.config import load_prefix_map

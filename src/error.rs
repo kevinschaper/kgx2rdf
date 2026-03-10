@@ -8,8 +8,8 @@ pub enum Error {
     #[error("Arrow error: {0}")]
     Arrow(#[from] arrow::error::ArrowError),
 
-    #[error("TOML parse error: {0}")]
-    TomlParse(#[from] toml::de::Error),
+    #[error("Schema error: {0}")]
+    Schema(String),
 
     #[error("Missing required column: {0}")]
     MissingColumn(String),
