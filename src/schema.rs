@@ -6,6 +6,9 @@ use linkml_schemaview::schemaview::SchemaView;
 use std::collections::HashMap;
 use std::path::Path;
 
+/// Pre-resolved column → (predicate_uri, PropertyType) map for parallel processing.
+pub type PredicateMap = HashMap<String, (String, PropertyType)>;
+
 const DEFAULT_NAMESPACE: &str = "https://www.example.org/UNKNOWN/";
 
 pub struct BiolinkSchema {
@@ -244,6 +247,20 @@ impl BiolinkSchema {
     fn deduplicate_prefixes(_val: &mut serde_yml::Value) {
         // No-op for now: text-level renaming handles the dct→dcterms case,
         // and the built-in add_missing_prefix checks by prefix name.
+    }
+
+    /// Pre-resolve a set of column names into an immutable `PredicateMap`.
+    ///
+    /// Calls `get_predicate()` for each column and collects the results.
+    /// The returned map is `Send + Sync`, suitable for parallel processing.
+    pub fn resolve_columns(&mut self, columns: &[String]) -> PredicateMap {
+        let mut map = PredicateMap::new();
+        for col in columns {
+            if let Some((uri, ptype)) = self.get_predicate(col) {
+                map.insert(col.clone(), (uri.to_string(), ptype));
+            }
+        }
+        map
     }
 
     /// Look up a DuckDB column name and return (predicate_uri, PropertyType).
@@ -508,6 +525,37 @@ mod tests {
     // -----------------------------------------------------------------------
     // Caching behavior
     // -----------------------------------------------------------------------
+
+    // -----------------------------------------------------------------------
+    // PredicateMap / resolve_columns tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_resolve_columns_matches_get_predicate() {
+        let mut schema = test_util::get_test_schema();
+        let columns: Vec<String> = vec![
+            "name", "category", "description", "subject", "predicate", "object",
+            "negated", "has_count", "file_source",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let pred_map = schema.resolve_columns(&columns);
+
+        // Now verify each entry matches get_predicate
+        for col in &columns {
+            let from_map = pred_map.get(col).map(|(u, p)| (u.as_str(), *p));
+            let from_get = schema.get_predicate(col);
+            assert_eq!(from_map, from_get, "Mismatch for column '{col}'");
+        }
+    }
+
+    #[test]
+    fn test_resolve_columns_returns_send_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<super::PredicateMap>();
+    }
 
     #[test]
     fn test_predicate_caching() {

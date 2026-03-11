@@ -20,6 +20,7 @@ use std::path::PathBuf;
 #[pyfunction]
 #[pyo3(signature = (batches, prefix_map, output_path, schema_path))]
 fn nodes_to_ntriples(
+    py: Python<'_>,
     batches: Vec<PyArrowType<RecordBatch>>,
     prefix_map: HashMap<String, String>,
     output_path: PathBuf,
@@ -29,12 +30,15 @@ fn nodes_to_ntriples(
         .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
     let expander = curie::CurieExpander::new(prefix_map);
 
-    nodes::convert_batches_to_ntriples(
-        batches.into_iter().map(|b| b.0),
-        &expander,
-        &mut biolink_schema,
-        &output_path,
-    )
+    // Release the GIL so rayon threads can run freely
+    py.allow_threads(|| {
+        nodes::convert_batches_to_ntriples(
+            batches.into_iter().map(|b| b.0),
+            &expander,
+            &mut biolink_schema,
+            &output_path,
+        )
+    })
     .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))
 }
 
@@ -42,6 +46,7 @@ fn nodes_to_ntriples(
 #[pyfunction]
 #[pyo3(signature = (batches, prefix_map, output_path, schema_path, reify=true))]
 fn edges_to_ntriples(
+    py: Python<'_>,
     batches: Vec<PyArrowType<RecordBatch>>,
     prefix_map: HashMap<String, String>,
     output_path: PathBuf,
@@ -52,13 +57,16 @@ fn edges_to_ntriples(
         .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))?;
     let expander = curie::CurieExpander::new(prefix_map);
 
-    edges::convert_batches_to_ntriples(
-        batches.into_iter().map(|b| b.0),
-        &expander,
-        &mut biolink_schema,
-        &output_path,
-        reify,
-    )
+    // Release the GIL so rayon threads can run freely
+    py.allow_threads(|| {
+        edges::convert_batches_to_ntriples(
+            batches.into_iter().map(|b| b.0),
+            &expander,
+            &mut biolink_schema,
+            &output_path,
+            reify,
+        )
+    })
     .map_err(|e| PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(e.to_string()))
 }
 

@@ -5,10 +5,12 @@ use crate::ntriples::{
     write_plain_literal_triple, write_typed_literal_triple, write_uri_triple, XSD_BOOLEAN,
     XSD_DOUBLE, XSD_INTEGER, XSD_STRING,
 };
-use crate::schema::BiolinkSchema;
+use crate::schema::{BiolinkSchema, PredicateMap};
 use arrow::record_batch::RecordBatch;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use rayon::prelude::*;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -19,23 +21,79 @@ pub fn convert_batches_to_ntriples(
     schema: &mut BiolinkSchema,
     output_path: &Path,
 ) -> Result<u64, crate::error::Error> {
+    let is_gz = output_path.extension().map_or(false, |e| e == "gz");
     let file = File::create(output_path)?;
-    let mut writer: Box<dyn Write> = if output_path.extension().map_or(false, |e| e == "gz") {
-        Box::new(BufWriter::with_capacity(
-            1024 * 1024,
-            GzEncoder::new(file, Compression::default()),
-        ))
+    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
+
+    // Collect all batches so we can process them in parallel
+    let all_batches: Vec<RecordBatch> = batches.collect();
+
+    let num_threads = rayon::current_num_threads();
+
+    // Union all column names across batches and pre-resolve predicates
+    let mut all_columns = HashSet::new();
+    for batch in &all_batches {
+        for name in get_column_names(batch) {
+            all_columns.insert(name);
+        }
+    }
+    let columns_vec: Vec<String> = all_columns.into_iter().collect();
+    let pred_map = schema.resolve_columns(&columns_vec);
+
+    let triple_count;
+
+    if is_gz {
+        // For .gz: process in chunks, gzip-compress per-batch in parallel.
+        // Each batch becomes an independent gzip member (standard multi-member gzip).
+        let mut count = 0u64;
+        let chunk_size = num_threads;
+
+        for chunk in all_batches.chunks(chunk_size) {
+            let results: Result<Vec<(Vec<u8>, u64)>, crate::error::Error> = chunk
+                .par_iter()
+                .map(|batch| {
+                    let mut buf = Vec::new();
+                    let c = process_batch_with_map(batch, expander, &pred_map, &mut buf)?;
+                    let mut compressed = Vec::new();
+                    let mut enc = GzEncoder::new(&mut compressed, Compression::default());
+                    enc.write_all(&buf)?;
+                    enc.finish()?;
+                    Ok((compressed, c))
+                })
+                .collect();
+
+            for (buf, c) in results? {
+                writer.write_all(&buf)?;
+                count += c;
+            }
+        }
+
+        writer.flush()?;
+        triple_count = count;
     } else {
-        Box::new(BufWriter::with_capacity(1024 * 1024, file))
-    };
+        // For uncompressed: each rayon thread processes a batch then writes
+        // through a Mutex, overlapping processing with I/O across threads.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Mutex;
 
-    let mut triple_count: u64 = 0;
+        let writer = Mutex::new(writer);
+        let atomic_count = AtomicU64::new(0);
 
-    for batch in batches {
-        triple_count += process_batch(&batch, expander, schema, &mut writer)?;
+        all_batches
+            .par_iter()
+            .try_for_each(|batch| -> Result<(), crate::error::Error> {
+                let mut buf = Vec::new();
+                let count = process_batch_with_map(batch, expander, &pred_map, &mut buf)?;
+                writer.lock().unwrap().write_all(&buf)?;
+                atomic_count.fetch_add(count, Ordering::Relaxed);
+                Ok(())
+            })?;
+
+        let mut writer = writer.into_inner().unwrap();
+        writer.flush()?;
+        triple_count = atomic_count.load(Ordering::Relaxed);
     }
 
-    writer.flush()?;
     Ok(triple_count)
 }
 
@@ -43,6 +101,17 @@ fn process_batch(
     batch: &RecordBatch,
     expander: &CurieExpander,
     schema: &mut BiolinkSchema,
+    writer: &mut impl Write,
+) -> Result<u64, crate::error::Error> {
+    let columns = get_column_names(batch);
+    let pred_map = schema.resolve_columns(&columns);
+    process_batch_with_map(batch, expander, &pred_map, writer)
+}
+
+pub(crate) fn process_batch_with_map(
+    batch: &RecordBatch,
+    expander: &CurieExpander,
+    pred_map: &PredicateMap,
     writer: &mut impl Write,
 ) -> Result<u64, crate::error::Error> {
     let mut count: u64 = 0;
@@ -64,7 +133,7 @@ fn process_batch(
                 continue;
             }
 
-            if let Some((predicate_str, prop_type)) = schema.get_predicate(column) {
+            if let Some((predicate_str, prop_type)) = pred_map.get(column.as_str()) {
                 match prop_type {
                     PropertyType::Uri => {
                         if let Some(value) = get_string_value(batch, column, row) {
@@ -250,6 +319,38 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // process_batch_with_map vs process_batch equivalence
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_process_batch_with_map_matches_original() {
+        let mut schema = test_util::get_test_schema();
+        let expander = monarch_expander();
+        let batch = make_node_batch(vec![
+            ("id", string_col(vec![Some("APO:0000152"), Some("MONDO:0000001")])),
+            ("name", string_col(vec![Some("some name"), Some("disease")])),
+            ("category", string_col(vec![Some("biolink:NamedThing"), Some("biolink:Disease")])),
+            ("provided_by", string_col(vec![Some("phenio_nodes"), Some("mondo_nodes")])),
+        ]);
+
+        // Via process_batch (uses schema internally)
+        let mut buf_original = Vec::new();
+        process_batch(&batch, &expander, &mut schema, &mut buf_original).unwrap();
+
+        // Via process_batch_with_map (pre-resolved)
+        let columns = crate::arrow_reader::get_column_names(&batch);
+        let pred_map = schema.resolve_columns(&columns);
+        let mut buf_map = Vec::new();
+        process_batch_with_map(&batch, &expander, &pred_map, &mut buf_map).unwrap();
+
+        assert_eq!(
+            String::from_utf8(buf_original).unwrap(),
+            String::from_utf8(buf_map).unwrap(),
+            "process_batch_with_map should produce identical output"
+        );
+    }
+
+    // -----------------------------------------------------------------------
     // Golden-expectation tests based on golden-monarch-kg.nt
     // -----------------------------------------------------------------------
 
@@ -408,6 +509,85 @@ mod tests {
             "Second category URI missing.\nGot:\n{output}"
         );
         assert_eq!(output.lines().count(), 2, "Expected 2 category triples.\nGot:\n{output}");
+    }
+
+    // -----------------------------------------------------------------------
+    // Parallel multi-batch tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_parallel_multi_batch_matches_sequential_content() {
+        let mut schema = test_util::get_test_schema();
+        let expander = monarch_expander();
+
+        let batches: Vec<RecordBatch> = (0..4)
+            .map(|i| {
+                make_node_batch(vec![
+                    ("id", string_col(vec![Some(&format!("MONDO:000000{i}"))])),
+                    ("name", string_col(vec![Some(&format!("disease_{i}"))])),
+                    ("category", string_col(vec![Some("biolink:Disease")])),
+                ])
+            })
+            .collect();
+
+        // Parallel via convert_batches_to_ntriples
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("nodes.nt");
+        let count = convert_batches_to_ntriples(
+            batches.clone().into_iter(),
+            &expander,
+            &mut schema,
+            &out,
+        )
+        .unwrap();
+
+        let output = std::fs::read_to_string(&out).unwrap();
+        let mut parallel_lines: Vec<&str> = output.lines().collect();
+        parallel_lines.sort();
+
+        // Sequential via process_batch
+        let mut seq_buf = Vec::new();
+        let columns: Vec<String> = vec!["id", "name", "category"].iter().map(|s| s.to_string()).collect();
+        let pred_map = schema.resolve_columns(&columns);
+        for batch in &batches {
+            process_batch_with_map(batch, &expander, &pred_map, &mut seq_buf).unwrap();
+        }
+        let seq_output = String::from_utf8(seq_buf).unwrap();
+        let mut seq_lines: Vec<&str> = seq_output.lines().collect();
+        seq_lines.sort();
+
+        assert_eq!(parallel_lines, seq_lines, "Sorted lines should match");
+        assert_eq!(count, 8, "4 batches × 2 triples each = 8");
+    }
+
+    #[test]
+    fn test_multi_batch_triple_count_stable() {
+        let mut schema = test_util::get_test_schema();
+        let expander = monarch_expander();
+
+        let batches: Vec<RecordBatch> = (0..10)
+            .map(|i| {
+                make_node_batch(vec![
+                    ("id", string_col(vec![Some(&format!("MONDO:00000{:02}", i))])),
+                    ("name", string_col(vec![Some(&format!("disease_{i}"))])),
+                ])
+            })
+            .collect();
+
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("nodes.nt");
+        let count = convert_batches_to_ntriples(
+            batches.into_iter(),
+            &expander,
+            &mut schema,
+            &out,
+        )
+        .unwrap();
+
+        assert_eq!(count, 10, "10 batches × 1 triple each = 10");
+
+        let output = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(output.lines().count(), 10);
     }
 
     // -----------------------------------------------------------------------

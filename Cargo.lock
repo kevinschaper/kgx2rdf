@@ -1158,6 +1158,7 @@ dependencies = [
  "oxrdf",
  "oxttl",
  "pyo3",
+ "rayon",
  "schemaview",
  "serde_path_to_error",
  "serde_yml",

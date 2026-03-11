@@ -5,10 +5,12 @@ use crate::ntriples::{
     write_plain_literal_triple, write_typed_literal_triple, write_uri_triple, XSD_BOOLEAN,
     XSD_DOUBLE, XSD_INTEGER, XSD_STRING,
 };
-use crate::schema::BiolinkSchema;
+use crate::schema::{BiolinkSchema, PredicateMap};
 use arrow::record_batch::RecordBatch;
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use rayon::prelude::*;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
@@ -32,23 +34,81 @@ pub fn convert_batches_to_ntriples(
     output_path: &Path,
     reify: bool,
 ) -> Result<u64, crate::error::Error> {
+    let is_gz = output_path.extension().map_or(false, |e| e == "gz");
     let file = File::create(output_path)?;
-    let mut writer: Box<dyn Write> = if output_path.extension().map_or(false, |e| e == "gz") {
-        Box::new(BufWriter::with_capacity(
-            1024 * 1024,
-            GzEncoder::new(file, Compression::default()),
-        ))
+    let mut writer = BufWriter::with_capacity(4 * 1024 * 1024, file);
+
+    // Collect all batches so we can process them in parallel
+    let all_batches: Vec<RecordBatch> = batches.collect();
+
+    let num_threads = rayon::current_num_threads();
+
+    // Union all column names across batches and pre-resolve predicates
+    let mut all_columns = HashSet::new();
+    for batch in &all_batches {
+        for name in get_column_names(batch) {
+            all_columns.insert(name);
+        }
+    }
+    let columns_vec: Vec<String> = all_columns.into_iter().collect();
+    let pred_map = schema.resolve_columns(&columns_vec);
+
+    let triple_count;
+
+    if is_gz {
+        // For .gz: process in chunks, gzip-compress per-batch in parallel.
+        // Each batch becomes an independent gzip member (standard multi-member gzip).
+        let mut count = 0u64;
+        let chunk_size = num_threads;
+
+        for chunk in all_batches.chunks(chunk_size) {
+            let results: Result<Vec<(Vec<u8>, u64)>, crate::error::Error> = chunk
+                .par_iter()
+                .map(|batch| {
+                    let mut buf = Vec::new();
+                    let c =
+                        process_edge_batch_with_map(batch, expander, &pred_map, reify, &mut buf)?;
+                    let mut compressed = Vec::new();
+                    let mut enc = GzEncoder::new(&mut compressed, Compression::default());
+                    enc.write_all(&buf)?;
+                    enc.finish()?;
+                    Ok((compressed, c))
+                })
+                .collect();
+
+            for (buf, c) in results? {
+                writer.write_all(&buf)?;
+                count += c;
+            }
+        }
+
+        writer.flush()?;
+        triple_count = count;
     } else {
-        Box::new(BufWriter::with_capacity(1024 * 1024, file))
-    };
+        // For uncompressed: each rayon thread processes a batch then writes
+        // through a Mutex, overlapping processing with I/O across threads.
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::Mutex;
 
-    let mut triple_count: u64 = 0;
+        let writer = Mutex::new(writer);
+        let atomic_count = AtomicU64::new(0);
 
-    for batch in batches {
-        triple_count += process_edge_batch(&batch, expander, schema, reify, &mut writer)?;
+        all_batches
+            .par_iter()
+            .try_for_each(|batch| -> Result<(), crate::error::Error> {
+                let mut buf = Vec::new();
+                let count =
+                    process_edge_batch_with_map(batch, expander, &pred_map, reify, &mut buf)?;
+                writer.lock().unwrap().write_all(&buf)?;
+                atomic_count.fetch_add(count, Ordering::Relaxed);
+                Ok(())
+            })?;
+
+        let mut writer = writer.into_inner().unwrap();
+        writer.flush()?;
+        triple_count = atomic_count.load(Ordering::Relaxed);
     }
 
-    writer.flush()?;
     Ok(triple_count)
 }
 
@@ -67,6 +127,18 @@ fn process_edge_batch(
     batch: &RecordBatch,
     expander: &CurieExpander,
     schema: &mut BiolinkSchema,
+    reify: bool,
+    writer: &mut impl Write,
+) -> Result<u64, crate::error::Error> {
+    let columns = get_column_names(batch);
+    let pred_map = schema.resolve_columns(&columns);
+    process_edge_batch_with_map(batch, expander, &pred_map, reify, writer)
+}
+
+pub(crate) fn process_edge_batch_with_map(
+    batch: &RecordBatch,
+    expander: &CurieExpander,
+    pred_map: &PredicateMap,
     reify: bool,
     writer: &mut impl Write,
 ) -> Result<u64, crate::error::Error> {
@@ -132,7 +204,7 @@ fn process_edge_batch(
                     }
                 }
 
-                if let Some((pred_str, prop_type)) = schema.get_predicate(column) {
+                if let Some((pred_str, prop_type)) = pred_map.get(*column) {
                     match prop_type {
                         PropertyType::Uri => {
                             if let Some(value) = get_string_value(batch, column, row) {
@@ -357,6 +429,40 @@ mod tests {
         let mut buf = Vec::new();
         process_edge_batch(batch, expander, schema, reify, &mut buf).unwrap();
         String::from_utf8(buf).unwrap()
+    }
+
+    // -----------------------------------------------------------------------
+    // process_edge_batch_with_map vs process_edge_batch equivalence
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_process_edge_batch_with_map_matches_original() {
+        let mut schema = test_util::get_test_schema();
+        let expander = monarch_expander();
+        let batch = make_edge_batch(vec![
+            ("id", string_col(vec![Some("uuid:edge1"), Some("uuid:edge2")])),
+            ("subject", string_col(vec![Some("MONDO:0000001"), Some("MONDO:0000002")])),
+            ("predicate", string_col(vec![Some("biolink:has_phenotype"), Some("biolink:subclass_of")])),
+            ("object", string_col(vec![Some("HP:0000001"), Some("HP:0000002")])),
+            ("primary_knowledge_source", string_col(vec![Some("infores:mondo"), Some("infores:hp")])),
+            ("agent_type", string_col(vec![Some("not_provided"), Some("not_provided")])),
+        ]);
+
+        // Via process_edge_batch (uses schema internally)
+        let mut buf_original = Vec::new();
+        process_edge_batch(&batch, &expander, &mut schema, true, &mut buf_original).unwrap();
+
+        // Via process_edge_batch_with_map (pre-resolved)
+        let columns = crate::arrow_reader::get_column_names(&batch);
+        let pred_map = schema.resolve_columns(&columns);
+        let mut buf_map = Vec::new();
+        process_edge_batch_with_map(&batch, &expander, &pred_map, true, &mut buf_map).unwrap();
+
+        assert_eq!(
+            String::from_utf8(buf_original).unwrap(),
+            String::from_utf8(buf_map).unwrap(),
+            "process_edge_batch_with_map should produce identical output"
+        );
     }
 
     // -----------------------------------------------------------------------
@@ -620,6 +726,54 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
+    // Parallel multi-batch tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_parallel_edge_batches_match_sequential() {
+        let mut schema = test_util::get_test_schema();
+        let expander = monarch_expander();
+
+        let batches: Vec<RecordBatch> = (0..4)
+            .map(|i| {
+                make_edge_batch(vec![
+                    ("id", string_col(vec![Some(&format!("uuid:edge{i}"))])),
+                    ("subject", string_col(vec![Some(&format!("MONDO:000000{i}"))])),
+                    ("predicate", string_col(vec![Some("biolink:has_phenotype")])),
+                    ("object", string_col(vec![Some(&format!("HP:000000{i}"))])),
+                ])
+            })
+            .collect();
+
+        // Parallel via convert_batches_to_ntriples
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("edges.nt");
+        let count = convert_batches_to_ntriples(
+            batches.clone().into_iter(),
+            &expander,
+            &mut schema,
+            &out,
+            true,
+        )
+        .unwrap();
+
+        // 4 batches × 6 triples each (rdf:subject, rdf:predicate, rdf:object,
+        // knowledge_source default, rdf:type, direct triple) = 24
+        assert_eq!(count, 24, "4 batches × 6 triples = 24");
+
+        let output = std::fs::read_to_string(&out).unwrap();
+        assert_eq!(output.lines().count(), 24);
+
+        // Verify all edges present
+        for i in 0..4 {
+            assert!(
+                output.contains(&format!("urn:uuid:edge{i}")),
+                "edge{i} missing from output"
+            );
+        }
+    }
+
+    // -----------------------------------------------------------------------
     // Coverage gaps from kgx: default knowledge_source injection
     // -----------------------------------------------------------------------
 
@@ -748,9 +902,9 @@ mod tests {
         )
         .unwrap();
 
-        // Read back and decompress
+        // Read back and decompress (MultiGzDecoder handles multi-member gzip)
         let gz_file = std::fs::File::open(&gz_path).unwrap();
-        let mut decoder = flate2::read::GzDecoder::new(gz_file);
+        let mut decoder = flate2::read::MultiGzDecoder::new(gz_file);
         let mut content = String::new();
         std::io::Read::read_to_string(&mut decoder, &mut content).unwrap();
 
